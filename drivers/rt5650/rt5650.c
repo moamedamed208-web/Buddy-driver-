@@ -1043,6 +1043,69 @@ static NTSTATUS rt5650_release_hardware(_In_ WDFDEVICE FxDevice,
 	return STATUS_SUCCESS;
 }
 
+//
+// Google Buddy (Chromebase 24): CoolStar's Broadwell SST driver only streams
+// I2S on SSP0 (DSP is clock provider, MCLK 24 MHz, 48 kHz 16 bit) and never
+// calls the codec. So the path AIF1 -> DAC1 -> SPK MIX -> speaker amp is
+// switched on here once, at D0 entry. Experimental.
+//
+static void rt5650_buddy_speaker_on(PRT5650_CONTEXT pDevice)
+{
+	/* PLL1: 24 MHz MCLK -> 24.6 MHz (N=39, M=8, K=2), ASRC absorbs the offset */
+	rt5650_reg_update(pDevice, RT5645_PWR_ANLG1,
+		RT5645_PWR_VREF1 | RT5645_PWR_MB | RT5645_PWR_BG | RT5645_PWR_VREF2 |
+		RT5645_PWR_FV1 | RT5645_PWR_FV2,
+		RT5645_PWR_VREF1 | RT5645_PWR_MB | RT5645_PWR_BG | RT5645_PWR_VREF2 |
+		RT5645_PWR_FV1 | RT5645_PWR_FV2);
+	rt5650_reg_write(pDevice, RT5645_PLL_CTRL1, (39 << RT5645_PLL_N_SFT) | 2);
+	rt5650_reg_write(pDevice, RT5645_PLL_CTRL2, 8 << RT5645_PLL_M_SFT);
+	rt5650_reg_update(pDevice, RT5645_PWR_ANLG2, RT5645_PWR_PLL, RT5645_PWR_PLL);
+	msleep(40);
+	rt5650_reg_update(pDevice, RT5645_GLB_CLK,
+		RT5645_SCLK_SRC_MASK | RT5645_PLL1_SRC_MASK,
+		RT5645_SCLK_SRC_PLL1 | RT5645_PLL1_SRC_MCLK);
+
+	/* ASRC for I2S1 and the stereo DAC filter (rt5645 "I2S1 ASRC", "DAC STO ASRC") */
+	rt5650_reg_update(pDevice, RT5645_ASRC_1, (1 << 11) | (1 << 10), (1 << 11) | (1 << 10));
+	rt5650_reg_update(pDevice, RT5645_ASRC_2,
+		RT5645_DA_STO_CLK_SEL_MASK, RT5645_CLK_SEL_I2S1_ASRC << RT5645_DA_STO_CLK_SEL_SFT);
+
+	/* AIF1: I2S, 16 bit, codec is clock consumer */
+	rt5650_reg_update(pDevice, RT5645_I2S1_SDP,
+		RT5645_I2S_MS_MASK | (1 << 8) | RT5645_I2S_DF_MASK | RT5650_I2S_DL_MASK,
+		RT5645_I2S_MS_S);
+	rt5650_reg_update(pDevice, RT5645_ADDA_CLK1, RT5645_I2S_PD1_MASK, 1 << RT5645_I2S_PD1_SFT);
+
+	rt5650_reg_update(pDevice, RT5645_GEN_CTRL1, RT5645_DIG_GATE_CTRL, RT5645_DIG_GATE_CTRL);
+	rt5650_reg_update(pDevice, RT5645_PWR_DIG1,
+		RT5645_PWR_I2S1 | RT5645_PWR_DAC_L1 | RT5645_PWR_DAC_R1,
+		RT5645_PWR_I2S1 | RT5645_PWR_DAC_L1 | RT5645_PWR_DAC_R1);
+	rt5650_reg_update(pDevice, RT5645_PWR_DIG2, RT5645_PWR_DAC_S1F, RT5645_PWR_DAC_S1F);
+	rt5650_reg_update(pDevice, RT5645_PWR_MIXER,
+		RT5645_PWR_SM_L | RT5645_PWR_SM_R, RT5645_PWR_SM_L | RT5645_PWR_SM_R);
+	rt5650_reg_update(pDevice, RT5645_PWR_VOL,
+		RT5645_PWR_SV_L | RT5645_PWR_SV_R, RT5645_PWR_SV_L | RT5645_PWR_SV_R);
+
+	/* routing: IF1 -> DAC1 -> Stereo DAC MIX -> SPK MIX -> SPKVOL */
+	rt5650_reg_update(pDevice, RT5645_AD_DA_MIXER,
+		(1 << RT5645_M_DAC1_L_SFT) | (1 << RT5645_M_DAC1_R_SFT) |
+		(0x3 << RT5645_DAC1_L_SEL_SFT) | (0x3 << RT5645_DAC1_R_SEL_SFT), 0);
+	rt5650_reg_update(pDevice, RT5645_STO_DAC_MIXER, RT5645_M_DAC_L1 | RT5645_M_DAC_R1, 0);
+	rt5650_reg_update(pDevice, RT5650_A_DAC_SOUR,
+		(1 << RT5650_A_DAC1_L_IN_SFT) | (1 << RT5650_A_DAC1_R_IN_SFT), 0);
+	rt5650_reg_update(pDevice, RT5645_SPK_L_MIXER, RT5645_M_DAC_L1_SM_L, 0);
+	rt5650_reg_update(pDevice, RT5645_SPK_R_MIXER, RT5645_M_DAC_R1_SM_R, 0);
+	rt5650_reg_update(pDevice, RT5645_SPO_MIXER,
+		RT5645_M_SV_L_SPM_L | RT5645_M_SV_R_SPM_R, 0);
+	rt5650_reg_update(pDevice, RT5645_SPK_VOL,
+		RT5645_L_MUTE | RT5645_VOL_L_MUTE | RT5645_R_MUTE | RT5645_VOL_R_MUTE, 0);
+
+	/* class D amplifier on */
+	rt5650_reg_update(pDevice, RT5645_PWR_DIG1,
+		RT5645_PWR_CLS_D | RT5645_PWR_CLS_D_R | RT5645_PWR_CLS_D_L,
+		RT5645_PWR_CLS_D | RT5645_PWR_CLS_D_R | RT5645_PWR_CLS_D_L);
+}
+
 static NTSTATUS rt5650_d0_entry(_In_ WDFDEVICE FxDevice, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
 	PRT5650_CONTEXT pDevice = GetDeviceContext(FxDevice);
@@ -1061,6 +1124,8 @@ static NTSTATUS rt5650_d0_entry(_In_ WDFDEVICE FxDevice, _In_ WDF_POWER_DEVICE_S
 	pDevice->HeadsetMicActive = FALSE;
 	pDevice->HpAmpCount = 0;
 	status = rt5650_init(pDevice);
+	if (NT_SUCCESS(status))
+		rt5650_buddy_speaker_on(pDevice);
 	WdfWaitLockRelease(pDevice->RegLock);
 	if (!NT_SUCCESS(status))
 		return status;
